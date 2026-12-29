@@ -1,4 +1,4 @@
-name: tests
+name: CI/CD
 
 on:
   push:
@@ -22,17 +22,63 @@ jobs:
       - name: Setup PHP
         uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2
         with:
-          php-version: '8.3'
+          php-version: "8.4"
           tools: composer:v2
           coverage: none
 
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '22'
+          node-version: "22"
 
       - name: Setup Application
         run: composer setup
 
       - name: Run CI Checks
         run: composer ci:check
+
+      # Everything below runs only for pushes to main, never for pull requests.
+      - name: Package release
+        if: github.event_name == 'push'
+        run: |
+          composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader
+          tar -czf "$RUNNER_TEMP/release.tar.gz" \
+            --exclude=./.git --exclude=./.github --exclude=./.env \
+            --exclude=./node_modules --exclude=./storage --exclude=./tests \
+            --exclude='./database/*.sqlite*' .
+
+      - name: Upload release
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
+  deploy:
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: production
+      url: https://shahadat.dev
+    concurrency:
+      group: production
+
+    steps:
+      - name: Download release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+
+      - name: Deploy
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          (umask 077; printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key)
+          echo '23.94.152.123 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINrloLv4Aor/H0TFZj7vu6J7ZdUSFdfUsdoFVQbBhn6A' > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            deploy@23.94.152.123 "$GITHUB_SHA" < release.tar.gz
